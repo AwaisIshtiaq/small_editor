@@ -60,3 +60,8 @@ tool-results/
 worklog.md
 download/
 .zscripts/
+# Runtime data
+.data/
+.next/
+dev.log
+db/custom.db
