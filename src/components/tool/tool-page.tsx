@@ -73,6 +73,7 @@ export function ToolPage({ tool, info }: { tool: ToolDef; info?: ToolInfo }) {
   const [busy, setBusy] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const [taskId, setTaskId] = useState<string | null>(null)
+  const [asyncJobId, setAsyncJobId] = useState<string | null>(null)
   const [progress, setProgress] = useState(0)
   const [outputs, setOutputs] = useState<OutputItem[]>([])
   const [pdfBytes, setPdfBytes] = useState<Uint8Array | null>(null)
@@ -177,6 +178,485 @@ export function ToolPage({ tool, info }: { tool: ToolDef; info?: ToolInfo }) {
       }
       setBusy(true)
       try {
+        // ─── COMPRESS: route through Stirling-PDF via /api/pdf/compress ───
+        if (tool.slug === 'compress') {
+          // Map UI quality → Stirling-PDF optimizeLevel (1=lossless, 9=smallest)
+          const QUALITY_TO_LEVEL: Record<string, number> = {
+            lossless: 1,
+            great: 2,
+            good: 3,
+            recommended: 5,
+            extremely: 9,
+          }
+          const quality = String(params.quality ?? 'recommended')
+          let optimizeLevel = QUALITY_TO_LEVEL[quality] ?? 5
+
+          // "Also recompress images" checkbox → push one level stronger (max 9)
+          if (params.compressImages === true && optimizeLevel < 9) {
+            optimizeLevel = Math.min(9, optimizeLevel + 1)
+          }
+
+          const origRes = await fetch(`/api/files/${files[0].id}`)
+          if (!origRes.ok) throw new Error(await apiError(origRes))
+          const origBlob = await origRes.blob()
+
+          const fd = new FormData()
+          fd.append(
+            'fileInput',
+            new File([origBlob], files[0].name, { type: 'application/pdf' }),
+          )
+          fd.append('optimizeLevel', String(optimizeLevel))
+
+          const res = await fetch('/api/pdf/compress', { method: 'POST', body: fd })
+          if (!res.ok) throw new Error(await apiError(res))
+
+          const outBlob = await res.blob()
+          const disposition = res.headers.get('content-disposition') ?? ''
+          const match = disposition.match(/filename="([^"]+)"/)
+          const outName =
+            match?.[1] ?? `${files[0].name.replace(/\.pdf$/i, '')}_compressed.pdf`
+
+          const upFd = new FormData()
+          upFd.append('files', new File([outBlob], outName, { type: 'application/pdf' }))
+          const upRes = await fetch('/api/upload', { method: 'POST', body: upFd })
+          if (!upRes.ok) throw new Error(await apiError(upRes))
+          const upData = (await upRes.json()) as { files: UploadedFile[] }
+
+          setOutputs(upData.files as unknown as OutputItem[])
+          setPhase('done')
+          return
+        }
+
+                // ─── MERGE: multiple PDFs in order → Stirling-PDF ───
+        if (tool.slug === 'merge') {
+          if (files.length < 2) {
+            throw new Error('Need at least 2 files to merge')
+          }
+
+          const fd = new FormData()
+          for (const f of files) {
+            const r = await fetch(`/api/files/${f.id}`)
+            if (!r.ok) throw new Error(await apiError(r))
+            const blob = await r.blob()
+            fd.append(
+              'fileInput',
+              new File([blob], f.name, { type: 'application/pdf' }),
+            )
+          }
+
+          const res = await fetch('/api/pdf/merge', { method: 'POST', body: fd })
+          if (!res.ok) throw new Error(await apiError(res))
+
+          const outBlob = await res.blob()
+          const disposition = res.headers.get('content-disposition') ?? ''
+          const match = disposition.match(/filename="([^"]+)"/)
+          const outName = match?.[1] ?? 'merged.pdf'
+
+          const upFd = new FormData()
+          upFd.append('files', new File([outBlob], outName, { type: 'application/pdf' }))
+          const upRes = await fetch('/api/upload', { method: 'POST', body: upFd })
+          if (!upRes.ok) throw new Error(await apiError(upRes))
+          const upData = (await upRes.json()) as { files: UploadedFile[] }
+
+          setOutputs(upData.files as unknown as OutputItem[])
+          setPhase('done')
+          return
+        }
+
+                // ─── SPLIT: page ranges or fixed-step groups → Stirling-PDF ───
+                // ─── SPLIT FAMILY: 5 slugs → Stirling-PDF ───
+        if (
+          tool.slug === 'split' ||
+          tool.slug === 'split-size' ||
+          tool.slug === 'split-bookmarks' ||
+          tool.slug === 'split-middle'
+        ) {
+          const origRes = await fetch(`/api/files/${files[0].id}`)
+          if (!origRes.ok) throw new Error(await apiError(origRes))
+          const origBlob = await origRes.blob()
+
+          const fd = new FormData()
+          fd.append(
+            'fileInput',
+            new File([origBlob], files[0].name, { type: 'application/pdf' }),
+          )
+
+          // ── split (ranges / every-N-pages) ──
+          if (tool.slug === 'split') {
+            const mode = String(params.mode ?? 'ranges')
+            const ranges = String(params.ranges ?? '').trim()
+            const step = Number(params.step ?? 1)
+
+            let pageNumbers = ''
+            if (mode === 'ranges') {
+              if (!ranges) throw new Error('Enter at least one page range.')
+              pageNumbers = ranges
+            } else {
+              if (!Number.isFinite(step) || step < 1) {
+                throw new Error('Step must be a positive number.')
+              }
+              const bytes = new Uint8Array(await origBlob.arrayBuffer())
+              const total = await pageCount(bytes)
+              if (total < 1) throw new Error('Could not determine page count.')
+              const parts: string[] = []
+              for (let s = 1; s <= total; s += step) {
+                const e = Math.min(s + step - 1, total)
+                parts.push(s === e ? String(s) : `${s}-${e}`)
+              }
+              pageNumbers = parts.join(',')
+            }
+            fd.append('mode', 'ranges')
+            fd.append('pageNumbers', pageNumbers)
+          }
+
+          // ── split-size: { size, sizeUnit } → "10MB" ──
+          else if (tool.slug === 'split-size') {
+            const size = Number(params.size ?? 10)
+            const unit = String(params.sizeUnit ?? 'MB')
+            if (!Number.isFinite(size) || size <= 0) {
+              throw new Error('Enter a positive size.')
+            }
+            fd.append('mode', 'size')
+            fd.append('value', `${size}${unit}`)
+          }
+
+          // ── split-bookmarks: { level } → bookmarkLevel ──
+          else if (tool.slug === 'split-bookmarks') {
+            const level = Number(params.level ?? 1)
+            if (!Number.isFinite(level) || level < 1) {
+              throw new Error('Bookmark level must be 1 or higher.')
+            }
+            if (String(params.expression ?? '').trim()) {
+              throw new Error('Title filter is not supported by the engine yet.')
+            }
+            fd.append('mode', 'bookmark')
+            fd.append('bookmarkLevel', String(level))
+          }
+
+          // ── split-middle: { mode } → 2 equal divisions ──
+          else if (tool.slug === 'split-middle') {
+            const orient = String(params.mode ?? 'vertical') // 'vertical' = left/right
+            const ratio = Number(params.ratio ?? 50)
+            if (Math.abs(ratio - 50) > 0.5) {
+              throw new Error('Only a 50/50 split is supported right now.')
+            }
+            fd.append('mode', 'sections')
+            if (orient === 'vertical') {
+              fd.append('horizontalDivisions', '2')
+              fd.append('verticalDivisions', '1')
+            } else {
+              fd.append('horizontalDivisions', '1')
+              fd.append('verticalDivisions', '2')
+            }
+          }
+
+          const res = await fetch('/api/pdf/split', { method: 'POST', body: fd })
+          if (!res.ok) throw new Error(await apiError(res))
+
+          const outBlob = await res.blob()
+          const disposition = res.headers.get('content-disposition') ?? ''
+          const match = disposition.match(/filename="([^"]+)"/)
+          const outName = match?.[1] ?? 'split-output.pdf'
+          const outMime = outBlob.type || 'application/octet-stream'
+
+          if (outMime === 'application/zip' || outName.endsWith('.zip')) {
+            const url = URL.createObjectURL(new Blob([outBlob], { type: 'application/zip' }))
+            setDirect({ name: outName, url, size: outBlob.size })
+            setPhase('done')
+            return
+          }
+
+          const upFd = new FormData()
+          upFd.append('files', new File([outBlob], outName, { type: 'application/pdf' }))
+          const upRes = await fetch('/api/upload', { method: 'POST', body: upFd })
+          if (!upRes.ok) throw new Error(await apiError(upRes))
+          const upData = (await upRes.json()) as { files: UploadedFile[] }
+
+          setOutputs(upData.files as unknown as OutputItem[])
+          setPhase('done')
+          return
+        }
+
+        // ─── SPLIT-TEXT: no Stirling endpoint exists ───
+        if (tool.slug === 'split-text') {
+          throw new Error('Split by text is not available yet.')
+        }
+
+                // ─── ROTATE: all pages by fixed angle → Stirling-PDF ───
+        if (tool.slug === 'rotate') {
+          const angle = Number(params.angle ?? 90)
+          if (![90, 180, 270].includes(angle)) {
+            throw new Error('Choose 90°, 180°, or 270°.')
+          }
+
+          const origRes = await fetch(`/api/files/${files[0].id}`)
+          if (!origRes.ok) throw new Error(await apiError(origRes))
+          const origBlob = await origRes.blob()
+
+          const fd = new FormData()
+          fd.append(
+            'fileInput',
+            new File([origBlob], files[0].name, { type: 'application/pdf' }),
+          )
+          fd.append('angle', String(angle))
+
+          const res = await fetch('/api/pdf/rotate', { method: 'POST', body: fd })
+          if (!res.ok) throw new Error(await apiError(res))
+
+          const outBlob = await res.blob()
+          const disposition = res.headers.get('content-disposition') ?? ''
+          const match = disposition.match(/filename="([^"]+)"/)
+          const outName = match?.[1] ?? `${files[0].name.replace(/\.pdf$/i, '')}_rotated.pdf`
+
+          const upFd = new FormData()
+          upFd.append('files', new File([outBlob], outName, { type: 'application/pdf' }))
+          const upRes = await fetch('/api/upload', { method: 'POST', body: upFd })
+          if (!upRes.ok) throw new Error(await apiError(upRes))
+          const upData = (await upRes.json()) as { files: UploadedFile[] }
+
+          setOutputs(upData.files as unknown as OutputItem[])
+          setPhase('done')
+          return
+        }
+
+                // ─── WATERMARK (text) → Stirling-PDF ───
+        if (tool.slug === 'watermark') {
+          const text = String(params.text ?? params.watermarkText ?? '').trim()
+          if (!text) throw new Error('Enter watermark text.')
+
+          const fontSize = Number(params.fontSize ?? 30)
+          const rotation = Number(params.rotation ?? 45)
+          const opacityRaw = Number(params.opacity ?? 0.5)
+          const color = String(params.customColor ?? params.color ?? '#d3d3d3')
+
+          const origRes = await fetch(`/api/files/${files[0].id}`)
+          if (!origRes.ok) throw new Error(await apiError(origRes))
+          const origBlob = await origRes.blob()
+
+          const fd = new FormData()
+          fd.append(
+            'fileInput',
+            new File([origBlob], files[0].name, { type: 'application/pdf' }),
+          )
+          fd.append('watermarkText', text)
+          fd.append('fontSize', String(fontSize))
+          fd.append('rotation', String(rotation))
+          fd.append('opacity', String(opacityRaw))
+          fd.append('customColor', color)
+
+          const res = await fetch('/api/pdf/watermark', { method: 'POST', body: fd })
+          if (!res.ok) throw new Error(await apiError(res))
+
+          const outBlob = await res.blob()
+          const disposition = res.headers.get('content-disposition') ?? ''
+          const match = disposition.match(/filename="([^"]+)"/)
+          const outName =
+            match?.[1] ?? `${files[0].name.replace(/\.pdf$/i, '')}_watermarked.pdf`
+
+          const upFd = new FormData()
+          upFd.append('files', new File([outBlob], outName, { type: 'application/pdf' }))
+          const upRes = await fetch('/api/upload', { method: 'POST', body: upFd })
+          if (!upRes.ok) throw new Error(await apiError(upRes))
+          const upData = (await upRes.json()) as { files: UploadedFile[] }
+
+          setOutputs(upData.files as unknown as OutputItem[])
+          setPhase('done')
+          return
+        }
+                // ─── PROTECT: add password → Stirling-PDF ───
+        if (tool.slug === 'protect') {
+          const userPassword = String(params.userPassword ?? '').trim()
+          if (!userPassword) throw new Error('Set a user password.')
+
+          const origRes = await fetch(`/api/files/${files[0].id}`)
+          if (!origRes.ok) throw new Error(await apiError(origRes))
+          const origBlob = await origRes.blob()
+
+          const fd = new FormData()
+          fd.append('fileInput', new File([origBlob], files[0].name, { type: 'application/pdf' }))
+          fd.append('userPassword', userPassword)
+          fd.append('ownerPassword', String(params.ownerPassword ?? userPassword))
+          fd.append('keyLength', String(params.keyLength ?? '128'))
+
+          const res = await fetch('/api/pdf/protect', { method: 'POST', body: fd })
+          if (!res.ok) throw new Error(await apiError(res))
+
+          const outBlob = await res.blob()
+          const disposition = res.headers.get('content-disposition') ?? ''
+          const match = disposition.match(/filename="([^"]+)"/)
+          const outName = match?.[1] ?? `${files[0].name.replace(/\.pdf$/i, '')}_protected.pdf`
+
+          const upFd = new FormData()
+          upFd.append('files', new File([outBlob], outName, { type: 'application/pdf' }))
+          const upRes = await fetch('/api/upload', { method: 'POST', body: upFd })
+          if (!upRes.ok) throw new Error(await apiError(upRes))
+          const upData = (await upRes.json()) as { files: UploadedFile[] }
+
+          setOutputs(upData.files as unknown as OutputItem[])
+          setPhase('done')
+          return
+        }
+                // ─── UNLOCK: remove password → Stirling-PDF ───
+        if (tool.slug === 'unlock') {
+          const password = String(params.password ?? '').trim()
+          if (!password) throw new Error('Enter the PDF password.')
+
+          const origRes = await fetch(`/api/files/${files[0].id}`)
+          if (!origRes.ok) throw new Error(await apiError(origRes))
+          const origBlob = await origRes.blob()
+
+          const fd = new FormData()
+          fd.append('fileInput', new File([origBlob], files[0].name, { type: 'application/pdf' }))
+          fd.append('password', password)
+
+          const res = await fetch('/api/pdf/unlock', { method: 'POST', body: fd })
+          if (!res.ok) throw new Error(await apiError(res))
+
+          const outBlob = await res.blob()
+          const disposition = res.headers.get('content-disposition') ?? ''
+          const match = disposition.match(/filename="([^"]+)"/)
+          const outName = match?.[1] ?? `${files[0].name.replace(/\.pdf$/i, '')}_unlocked.pdf`
+
+          const upFd = new FormData()
+          upFd.append('files', new File([outBlob], outName, { type: 'application/pdf' }))
+          const upRes = await fetch('/api/upload', { method: 'POST', body: upFd })
+          if (!upRes.ok) throw new Error(await apiError(upRes))
+          const upData = (await upRes.json()) as { files: UploadedFile[] }
+
+          setOutputs(upData.files as unknown as OutputItem[])
+          setPhase('done')
+          return
+        }
+                // ─── PAGE NUMBERS → Stirling-PDF ───
+        if (tool.slug === 'page-numbers') {
+          const origRes = await fetch(`/api/files/${files[0].id}`)
+          if (!origRes.ok) throw new Error(await apiError(origRes))
+          const origBlob = await origRes.blob()
+
+          const fd = new FormData()
+          fd.append('fileInput', new File([origBlob], files[0].name, { type: 'application/pdf' }))
+          fd.append('position', String(params.position ?? 'bottomCenter'))
+          fd.append('startAt', String(params.startAt ?? 1))
+          fd.append('fontSize', String(params.fontSize ?? 12))
+          fd.append('margin', String(params.margin ?? 20))
+          fd.append('pages', String(params.pages ?? 'all'))
+          fd.append('font', String(params.font ?? 'helvetica'))
+          fd.append('pattern', String(params.pattern ?? ''))
+
+          const res = await fetch('/api/pdf/page-numbers', { method: 'POST', body: fd })
+          if (!res.ok) throw new Error(await apiError(res))
+
+          const outBlob = await res.blob()
+          const disposition = res.headers.get('content-disposition') ?? ''
+          const match = disposition.match(/filename="([^"]+)"/)
+          const outName = match?.[1] ?? `${files[0].name.replace(/\.pdf$/i, '')}_numbered.pdf`
+
+          const upFd = new FormData()
+          upFd.append('files', new File([outBlob], outName, { type: 'application/pdf' }))
+          const upRes = await fetch('/api/upload', { method: 'POST', body: upFd })
+          if (!upRes.ok) throw new Error(await apiError(upRes))
+          const upData = (await upRes.json()) as { files: UploadedFile[] }
+
+          setOutputs(upData.files as unknown as OutputItem[])
+          setPhase('done')
+          return
+        }
+                // ─── HEADER/FOOTER → Stirling-PDF ───
+        if (tool.slug === 'header-footer') {
+          const origRes = await fetch(`/api/files/${files[0].id}`)
+          if (!origRes.ok) throw new Error(await apiError(origRes))
+          const origBlob = await origRes.blob()
+
+          const fd = new FormData()
+          fd.append('fileInput', new File([origBlob], files[0].name, { type: 'application/pdf' }))
+          fd.append('pattern', String(params.pattern ?? ''))
+          fd.append('positions', JSON.stringify(params.positions ?? ['bottomCenter']))
+          fd.append('font', String(params.font ?? 'helvetica'))
+          fd.append('fontSize', String(params.fontSize ?? 12))
+          fd.append('color', String(params.color ?? '#000000'))
+          fd.append('margin', String(params.margin ?? 20))
+          fd.append('pages', String(params.pages ?? 'all'))
+          fd.append('startAt', String(params.startAt ?? 1))
+
+          const res = await fetch('/api/pdf/header-footer', { method: 'POST', body: fd })
+          if (!res.ok) throw new Error(await apiError(res))
+
+          const outBlob = await res.blob()
+          const disposition = res.headers.get('content-disposition') ?? ''
+          const match = disposition.match(/filename="([^"]+)"/)
+          const outName = match?.[1] ?? `${files[0].name.replace(/\.pdf$/i, '')}_header-footer.pdf`
+
+          const upFd = new FormData()
+          upFd.append('files', new File([outBlob], outName, { type: 'application/pdf' }))
+          const upRes = await fetch('/api/upload', { method: 'POST', body: upFd })
+          if (!upRes.ok) throw new Error(await apiError(upRes))
+          const upData = (await upRes.json()) as { files: UploadedFile[] }
+
+          setOutputs(upData.files as unknown as OutputItem[])
+          setPhase('done')
+          return
+        }
+                // ─── GRAYSCALE → compress-pdf with grayscale=true ───
+        if (tool.slug === 'grayscale') {
+          const origRes = await fetch(`/api/files/${files[0].id}`)
+          if (!origRes.ok) throw new Error(await apiError(origRes))
+          const origBlob = await origRes.blob()
+
+          const fd = new FormData()
+          fd.append('fileInput', new File([origBlob], files[0].name, { type: 'application/pdf' }))
+
+          const res = await fetch('/api/pdf/grayscale', { method: 'POST', body: fd })
+          if (!res.ok) throw new Error(await apiError(res))
+
+          const outBlob = await res.blob()
+          const disposition = res.headers.get('content-disposition') ?? ''
+          const match = disposition.match(/filename="([^"]+)"/)
+          const outName = match?.[1] ?? `${files[0].name.replace(/\.pdf$/i, '')}_grayscale.pdf`
+
+          const upFd = new FormData()
+          upFd.append('files', new File([outBlob], outName, { type: 'application/pdf' }))
+          const upRes = await fetch('/api/upload', { method: 'POST', body: upFd })
+          if (!upRes.ok) throw new Error(await apiError(upRes))
+          const upData = (await upRes.json()) as { files: UploadedFile[] }
+
+          setOutputs(upData.files as unknown as OutputItem[])
+          setPhase('done')
+          return
+        }
+
+
+                // ─── ASYNC TOOLS: pdf-to-word, pdf-to-ppt, pdf-to-excel, ocr ───
+        if (['pdf-to-word', 'pdf-to-ppt', 'pdf-to-excel', 'ocr'].includes(tool.slug)) {
+          const origRes = await fetch(`/api/files/${files[0].id}`)
+          if (!origRes.ok) throw new Error(await apiError(origRes))
+          const origBlob = await origRes.blob()
+
+          const fd = new FormData()
+          fd.append(
+            'fileInput',
+            new File([origBlob], files[0].name, { type: 'application/pdf' }),
+          )
+          // Pass through any extra scalar params (ocr languages, etc.)
+          for (const [k, v] of Object.entries(params)) {
+            if (typeof v === 'string' || typeof v === 'number') {
+              fd.append(k, String(v))
+            }
+          }
+
+          const res = await fetch(`/api/pdf/async/${tool.slug}`, {
+            method: 'POST',
+            body: fd,
+          })
+          if (!res.ok) throw new Error(await apiError(res))
+          const data = (await res.json()) as { jobId: string }
+
+          setAsyncJobId(data.jobId)
+          setProgress(0)
+          setPhase('prog')
+          return
+        }
+
+        // ─── ALL OTHER TOOLS: existing /api/tasks pipeline (unchanged) ───
         const res = await fetch('/api/tasks', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -236,6 +716,85 @@ export function ToolPage({ tool, info }: { tool: ToolDef; info?: ToolInfo }) {
       if (t) clearTimeout(t)
     }
   }, [phase, taskId, showToast])
+    // Poll async job status (Stirling /api/pdf/job/{id})
+  useEffect(() => {
+    if (phase !== 'prog' || !asyncJobId) return
+    let stopped = false
+    let t: ReturnType<typeof setTimeout> | undefined
+
+    const extByTool: Record<string, { ext: string; mime: string }> = {
+      'pdf-to-word': {
+        ext: 'docx',
+        mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      },
+      'pdf-to-ppt': {
+        ext: 'pptx',
+        mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      },
+      'pdf-to-excel': { ext: 'csv', mime: 'text/csv' },
+      ocr: { ext: 'pdf', mime: 'application/pdf' },
+    }
+
+    const tick = async () => {
+      try {
+        const res = await fetch(`/api/pdf/job/${asyncJobId}`)
+        if (!res.ok) throw new Error(await apiError(res))
+        const data = (await res.json()) as {
+          complete: boolean
+          error: string | null
+          progress?: number
+        }
+        if (stopped) return
+
+        if (typeof data.progress === 'number') {
+          setProgress(Math.min(100, Math.round(data.progress)))
+        }
+
+        if (data.complete) {
+          if (data.error) {
+            showToast(data.error)
+            setAsyncJobId(null)
+            setPhase('opt')
+            return
+          }
+
+          // Download result
+          const rr = await fetch(`/api/pdf/job/${asyncJobId}/result`)
+          if (!rr.ok) throw new Error(await apiError(rr))
+          const blob = await rr.blob()
+
+          const meta = extByTool[tool.slug] ?? { ext: 'pdf', mime: 'application/pdf' }
+          const origName = files[0]?.name.replace(/\.pdf$/i, '') || 'output'
+          const outName = `${origName}.${meta.ext}`
+
+          // Upload renamed + correctly-typed file to TTL store
+          const upFd = new FormData()
+          upFd.append('files', new File([blob], outName, { type: meta.mime }))
+          const upRes = await fetch('/api/upload', { method: 'POST', body: upFd })
+          if (!upRes.ok) throw new Error(await apiError(upRes))
+          const upData = (await upRes.json()) as { files: UploadedFile[] }
+
+          setOutputs(upData.files as unknown as OutputItem[])
+          setAsyncJobId(null)
+          setPhase('done')
+          return
+        }
+      } catch (err) {
+        if (!stopped) {
+          showToast(err instanceof Error ? err.message : 'Job failed')
+          setAsyncJobId(null)
+          setPhase('opt')
+        }
+        return
+      }
+      if (!stopped) t = setTimeout(tick, 2000)
+    }
+    t = setTimeout(tick, 2000)
+    return () => {
+      stopped = true
+      if (t) clearTimeout(t)
+    }
+  }, [phase, asyncJobId, tool.slug, files, showToast])
 
   // pdf-to-jpg client flow: render pages in the browser, zip with fflate.
   const runClientJpg = async (params: Record<string, unknown>) => {
@@ -288,6 +847,7 @@ export function ToolPage({ tool, info }: { tool: ToolDef; info?: ToolInfo }) {
     setFiles([])
     setOutputs([])
     setTaskId(null)
+    setAsyncJobId(null)
     setProgress(0)
     setPdfBytes(null)
     setOrder(null)
